@@ -2,6 +2,7 @@
 """Replace the website's public Android release under the existing publish lock."""
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 
 SITE = "mayday.colorchain.ru"
@@ -29,6 +31,7 @@ DOWNLOAD_LOCATIONS = re.compile(
 )
 PAGES = {"index.html", "en/index.html", "invite/index.html", "en/invite/index.html",
          "bankomet/index.html", "en/bankomet/index.html", "release.mjs"}
+ANDROID_POLICY = "updates/android-std.json"
 
 
 def require(condition, message):
@@ -158,6 +161,33 @@ def receive(file, size):
         os.fsync(stream.fileno())
 
 
+def android_policy(wire):
+    envelope = json.loads(wire)
+    require(set(envelope) == {"payload", "signature"}, "Invalid Android policy envelope")
+    require(bool(base64.b64decode(envelope["signature"], validate=True)), "Missing Android policy signature")
+    policy = json.loads(base64.b64decode(envelope["payload"], validate=True))
+    require(set(policy) == {"schema", "channel", "revision", "release"}
+            and policy["schema"] == 1 and policy["channel"] == "android-std"
+            and type(policy["revision"]) is int and policy["revision"] > 0, "Invalid Android policy")
+    return policy
+
+
+def verify_update_signature(wire, current_apk, temporary):
+    envelope = json.loads(wire)
+    key_path = Path(temporary) / "android-policy-key.der"
+    signature_path = Path(temporary) / "android-policy.sig"
+    with zipfile.ZipFile(current_apk) as apk:
+        public_key = apk.read("assets/mayday-update-key.txt").strip()
+    key_path.write_bytes(base64.b64decode(public_key, validate=True))
+    signature_path.write_bytes(base64.b64decode(envelope["signature"], validate=True))
+    result = subprocess.run(
+        ["openssl", "dgst", "-sha256", "-keyform", "DER", "-verify", str(key_path),
+         "-signature", str(signature_path)],
+        input=base64.b64decode(envelope["payload"], validate=True), capture_output=True, timeout=10,
+    )
+    require(result.returncode == 0, "Invalid Android update signature")
+
+
 def main():
     import fcntl
 
@@ -166,7 +196,10 @@ def main():
     mode.add_argument("--plan", action="store_true")
     mode.add_argument("--configure", action="store_true", help="Keep current version and retire previous website APKs")
     mode.add_argument("--publish", nargs=4, metavar=("NUMBER", "VERSION", "BYTES", "SHA256"))
+    parser.add_argument("--update-bytes", type=int, help="Read a signed Android update policy before the APK")
     args = parser.parse_args()
+    if args.update_bytes is not None and (not args.publish or not 0 < args.update_bytes <= 16384):
+        parser.error("--update-bytes requires --publish and a valid policy size")
     with (BASE / "publish.lock").open("r") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         require(regular(CONFIG), "Unexpected Nginx configuration path")
@@ -186,6 +219,7 @@ def main():
         root = current
         with tempfile.TemporaryDirectory(prefix=".android-upload-", dir=RELEASES) as temporary:
             stage = None
+            update = None
             if args.publish:
                 number, version, size, digest = args.publish
                 require(re.fullmatch(r"[1-9][0-9]*", number) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version)
@@ -193,6 +227,28 @@ def main():
                         and re.fullmatch(r"[a-f0-9]{64}", digest), "Invalid release metadata")
                 next_release = {"filename": f"mayday-{number}.apk", "version": version,
                                 "bytes": int(size), "sha256": digest}
+                policy_path = current / ANDROID_POLICY
+                require(regular(policy_path), "Missing current Android update policy")
+                current_policy_wire = policy_path.read_bytes()
+                current_policy = android_policy(current_policy_wire)
+                if args.update_bytes is not None:
+                    update = sys.stdin.buffer.read(args.update_bytes)
+                    require(len(update) == args.update_bytes, "Incomplete Android policy")
+                    policy = android_policy(update)
+                    verify_update_signature(update, keep, temporary)
+                    offer = policy["release"]
+                    require(isinstance(offer, dict) and type(offer.get("version")) is int and offer["version"] > 0
+                            and offer == {"file": next_release["filename"], "bytes": next_release["bytes"],
+                                          "sha256": digest, "version": offer["version"]}, "Android policy does not match APK")
+                    if next_release != release:
+                        require(policy["revision"] > current_policy["revision"], "Android update revision must increase")
+                        previous_offer = current_policy["release"]
+                        require(previous_offer is None or offer["version"] > previous_offer["version"],
+                                "Android update version must increase")
+                    else:
+                        require(update == current_policy_wire, "This release has a different signed policy")
+                elif next_release != release:
+                    require(current_policy["release"] is None, "Publish an update policy with the new APK")
                 if next_release != release:
                     require(int(number) > int(APK.fullmatch(keep.name)[1]), "Release number must increase")
                     stage = Path(temporary) / "site"
@@ -205,6 +261,8 @@ def main():
                     receive(apk, next_release["bytes"])
                     verify(apk, next_release)
                     update_metadata(stage, previous, next_release)
+                    if update is not None:
+                        atomic_write(stage / ANDROID_POLICY, update)
                     root = RELEASES / (apk.stem + "-" + digest[:12])
                     require(not root.exists() and not root.is_symlink(), "Candidate directory already exists")
                     release = next_release
@@ -216,6 +274,8 @@ def main():
             activated = False
             try:
                 if stage is not None:
+                    require((current / ANDROID_POLICY).read_bytes() == current_policy_wire,
+                            "Public Android policy changed during upload")
                     stage.rename(root)
                     activated = True
                 if candidate != original:
@@ -223,6 +283,9 @@ def main():
                     atomic_write(CONFIG, candidate)
                     reload_nginx()
                 verify_served(root, release)
+                if update is not None:
+                    require(subprocess.check_output(curl("/" + ANDROID_POLICY)) == update,
+                            "Published Android update policy differs")
             except BaseException:
                 if candidate != original and CONFIG.read_bytes() == candidate:
                     atomic_write(CONFIG, original)

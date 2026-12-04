@@ -1,5 +1,5 @@
 // Set only after the public Android package has been approved and uploaded.
-export const androidRelease = {"filename":"mayday-60.apk","version":"1.0","bytes":96577352,"sha256":"35213138800c50c4c8e2c184e35013e57aed4adfddb309b5f6034c583be26d32"};
+export const androidRelease = {"filename":"mayday-71.apk","version":"1.0","bytes":98563668,"sha256":"58860aeb861af199a8cfb66676c028757fb154e55c0001a3340828a2df3e6da0"};
 
 // Set after the signed and notarized DMG has been checked and uploaded.
 export const macRelease = null;
